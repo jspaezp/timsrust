@@ -1,4 +1,5 @@
 use memmap2::Mmap;
+use std::ops::{Bound, Range, RangeBounds};
 
 use crate::{Uri, cloud_store::CloudObject};
 
@@ -216,6 +217,7 @@ impl TryFrom<&Uri> for Inner {
 pub struct BinaryReader {
     inner: Inner,
     len: usize,
+    offset: usize,
     original_uri: Uri,
     effective_uri: Uri,
 }
@@ -247,9 +249,75 @@ impl BinaryReader {
         Ok(BinaryReader {
             inner,
             len,
+            offset: 0,
             original_uri,
             effective_uri,
         })
+    }
+
+    /// Open a byte range in an existing store without authentication, caching
+    /// or another HEAD request. Use `0..meta.size` for the whole object.
+    /// Both URI accessors report the store-relative object key. Reads use
+    /// the ETag from `meta` as a precondition when present.
+    #[cfg(feature = "cloud")]
+    pub fn from_object_store(
+        store: std::sync::Arc<dyn object_store::ObjectStore>,
+        meta: &object_store::ObjectMeta,
+        bytes: Range<u64>,
+    ) -> Result<Self, BinaryError> {
+        let uri = Uri::from(meta.location.as_ref());
+        Self {
+            inner: Inner::Cloud(CloudObject::from_meta(store, meta)),
+            len: usize::try_from(meta.size).map_err(std::io::Error::other)?,
+            offset: 0,
+            original_uri: uri.clone(),
+            effective_uri: uri,
+        }
+        .slice(bytes)
+    }
+
+    /// Restrict this reader to a subrange. Subsequent reads and views
+    /// are relative to the start of that range.
+    pub fn slice(mut self, bytes: Range<u64>) -> Result<Self, BinaryError> {
+        let start =
+            usize::try_from(bytes.start).map_err(std::io::Error::other)?;
+        let end = usize::try_from(bytes.end).map_err(std::io::Error::other)?;
+        let range = self.absolute_range(start..end)?;
+        self.offset = range.start;
+        self.len = range.len();
+        Ok(self)
+    }
+
+    fn absolute_range(
+        &self,
+        range: impl RangeBounds<usize>,
+    ) -> Result<Range<usize>, BinaryError> {
+        let after = |&value: &usize| {
+            value.checked_add(1).ok_or(BinaryError::OutOfBounds {
+                start: value,
+                end: value,
+                len: self.len,
+            })
+        };
+        let start = match range.start_bound() {
+            Bound::Included(&n) => n,
+            Bound::Excluded(n) => after(n)?,
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(n) => after(n)?,
+            Bound::Excluded(&n) => n,
+            Bound::Unbounded => self.len,
+        };
+        if start > end || end > self.len {
+            return Err(BinaryError::OutOfBounds {
+                start,
+                end,
+                len: self.len,
+            });
+        }
+        // Every slice is contained within its parent, whose end fits usize.
+        Ok(self.offset + start..self.offset + end)
     }
 
     /// Returns the length of the file in bytes.
@@ -279,11 +347,11 @@ impl BinaryReader {
         &self,
         range: impl std::ops::RangeBounds<usize>,
     ) -> Result<Vec<u8>, BinaryError> {
-        let range = crate::range(range, self.len());
+        let range = self.absolute_range(range)?;
         self.inner.range(range)
     }
 
-    /// Returns a copy of a byte range using memory-mapped access.
+    /// Borrows a byte range using memory-mapped access.
     ///
     /// Returns `Err(BinaryError::ViewUnavailable)` if the file is not mmap-backed.
     ///
@@ -302,7 +370,7 @@ impl BinaryReader {
         &self,
         range: impl std::ops::RangeBounds<usize>,
     ) -> Result<&[u8], BinaryError> {
-        let range = crate::range(range, self.len());
+        let range = self.absolute_range(range)?;
         self.inner.view_range(range)
     }
 
@@ -312,5 +380,48 @@ impl BinaryReader {
 
     pub fn effective_uri(&self) -> &Uri {
         &self.effective_uri
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_mmap() -> Result<(), BinaryError> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"abc123xyz")?;
+        let reader = BinaryReader::from(path)?.slice(2..7)?.slice(1..4)?;
+        assert_eq!(reader.len(), 3);
+        assert_eq!(reader.view_range(..)?, b"123");
+        assert_eq!(reader.read_range(1..=2)?, b"23");
+        assert!(reader.view_range(3..4).is_err());
+        assert!(reader.read_range(..=usize::MAX).is_err());
+        assert!(reader.slice(0..4).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "cloud")]
+    #[test]
+    fn bounded_object() -> Result<(), Box<dyn std::error::Error>> {
+        use object_store::{ObjectStoreExt, memory::InMemory};
+        let store = std::sync::Arc::new(InMemory::new());
+        let key = "test.bin".into();
+        crate::runtime::block_on(store.put(&key, "abc123xyz".into()))?;
+        let meta = crate::runtime::block_on(store.head(&key))?;
+        let reader =
+            BinaryReader::from_object_store(store.clone(), &meta, 3..6)?;
+        assert_eq!(reader.read_range(..)?, b"123");
+        assert_eq!(reader.read_range(1..)?, b"23");
+        assert!(reader.read_range(3..)?.is_empty());
+        assert!(reader.read_range(0..4).is_err());
+        assert!(
+            BinaryReader::from_object_store(store.clone(), &meta, 1..10)
+                .is_err()
+        );
+        crate::runtime::block_on(store.put(&key, "replaced!".into()))?;
+        assert!(reader.read_range(..).is_err());
+        Ok(())
     }
 }

@@ -1,28 +1,34 @@
+mod binary;
 pub(crate) mod compression1;
 pub(crate) mod compression2;
 pub(crate) mod frame_info_reader;
 
-use std::collections::HashMap;
-
-use timsrust_core::{FrameIons, utils::reader::Reader};
+use binary::TdfBinFileReader;
+use std::{collections::HashMap, path::Path};
+use timsrust_core::{
+    FrameIons, io::formats::binary::BinaryReader, utils::reader::Reader,
+};
 
 pub(crate) use frame_info_reader::FrameInfoReader;
 
 use crate::{
-    Metadata, TDFPathError,
+    TDFPathError,
     frame_reader::{
         compression1::{
             TdfBlobReaderCompression1, TdfBlobReaderErrorCompression1,
         },
         compression2::{TdfBlobReader, TdfBlobReaderError},
     },
+    metadata::compression_settings,
 };
 
 pub use frame_info_reader::FrameReaderErrorInternal;
 
 use super::{
     MetadataReaderError, QuadrupoleSettingsReaderError, TDFPathLike,
-    file_readers::sql_reader::SqlReaderError,
+    file_readers::sql_reader::{
+        ReadableSqlHashMap, SqlReader, SqlReaderError, metadata::SqlMetadata,
+    },
 };
 
 /// Adapts a raw blob reader (indexed by binary file offset) to be indexed by
@@ -98,12 +104,41 @@ impl std::ops::Deref for TdfFrameReader {
 
 impl TdfFrameReader {
     pub fn new(path: impl TDFPathLike) -> Result<Self, FrameReaderError> {
-        let metadata = Metadata::new(&path)?;
-        Self::without_metadata(
-            &path,
-            metadata.compression_type(),
-            metadata.max_peaks_per_scan(),
+        let path = path.to_timstof_path()?;
+        let sql = SqlReader::open(&path)?;
+        Self::from_sql(&sql, Self::open_binary(&path)?)
+    }
+
+    /// Read frames using an exact local SQLite path and an independent binary
+    /// reader. Byte zero of `binary` must be the start of `analysis.tdf_bin`.
+    /// SQLite is only accessed during construction. No sibling files are required.
+    pub fn from_parts(
+        sqlite_path: impl AsRef<Path>,
+        binary: BinaryReader,
+    ) -> Result<Self, FrameReaderError> {
+        Self::from_sql(&SqlReader::open_file(sqlite_path)?, binary)
+    }
+
+    fn from_sql(
+        sql: &SqlReader,
+        binary: BinaryReader,
+    ) -> Result<Self, FrameReaderError> {
+        let (compression_type, max_peaks_per_scan) =
+            compression_settings(&SqlMetadata::from_sql_reader(sql)?)?;
+        Self::build(
+            FrameInfoReader::from_sql_reader(sql)?,
+            binary,
+            compression_type,
+            max_peaks_per_scan,
         )
+    }
+
+    fn open_binary(
+        path: &crate::TDFPath,
+    ) -> Result<BinaryReader, FrameReaderError> {
+        BinaryReader::from(path.tdf_bin().as_ref())
+            .map_err(TdfBlobReaderError::from)
+            .map_err(FrameReaderError::from)
     }
 
     pub fn without_metadata(
@@ -111,23 +146,32 @@ impl TdfFrameReader {
         compression_type: u8,
         max_peaks_per_scan: usize,
     ) -> Result<Self, FrameReaderError> {
-        let info_reader = FrameInfoReader::new(&path)?;
-        let offsets = info_reader.offsets_map();
+        let path = path.to_timstof_path()?;
+        Self::build(
+            FrameInfoReader::new(&path)?,
+            Self::open_binary(&path)?,
+            compression_type,
+            max_peaks_per_scan,
+        )
+    }
+
+    fn build(
+        mut info_reader: FrameInfoReader,
+        binary: BinaryReader,
+        compression_type: u8,
+        max_peaks_per_scan: usize,
+    ) -> Result<Self, FrameReaderError> {
+        let offsets = info_reader.take_offsets();
+        let file = TdfBinFileReader::new(binary, offsets.values().copied());
         let ion_reader = match compression_type {
-            1 => {
-                let mut blob =
-                    TdfBlobReaderCompression1::new(path.to_timstof_path())?;
-                blob.set_max_peaks_per_scan(max_peaks_per_scan);
-                TdfIonReader::Compression1(TdfOffsetIonReader::new(
-                    blob, offsets,
-                ))
-            },
-            2 => {
-                let blob = TdfBlobReader::new(path.to_timstof_path())?;
-                TdfIonReader::Compression2(TdfOffsetIonReader::new(
-                    blob, offsets,
-                ))
-            },
+            1 => TdfIonReader::Compression1(TdfOffsetIonReader::new(
+                TdfBlobReaderCompression1::new(file, max_peaks_per_scan),
+                offsets,
+            )),
+            2 => TdfIonReader::Compression2(TdfOffsetIonReader::new(
+                TdfBlobReader::new(file),
+                offsets,
+            )),
             _ => {
                 return Err(FrameReaderError::CompressionTypeError(
                     compression_type,
@@ -185,4 +229,27 @@ pub enum FrameReaderError {
     FrameInfoReaderError(#[from] frame_info_reader::FrameReaderErrorInternal),
     #[error("{0}")]
     CoreFrameReaderError(#[from] timsrust_core::FrameReaderError),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_from_parts() -> Result<(), Box<dyn std::error::Error>> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/test.d");
+        let binary = BinaryReader::from(root.join("analysis.tdf_bin"))?;
+        let reader =
+            TdfFrameReader::from_parts(root.join("analysis.tdf"), binary)?;
+        let original = TdfFrameReader::new(root.to_str().unwrap())?;
+        assert_eq!(reader.len(), 4);
+        for (id, peaks) in [(1, 10), (2, 26), (3, 42), (4, 58)] {
+            let frame = reader.get_frame(id)?;
+            assert_eq!(frame.len(), peaks);
+            assert_eq!(frame, original.get_frame(id)?);
+        }
+        assert!(reader.get_frame(5).is_err());
+        Ok(())
+    }
 }

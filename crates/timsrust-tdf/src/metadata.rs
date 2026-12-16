@@ -34,10 +34,8 @@ impl Metadata {
         let tdf_sql_reader = SqlReader::open(&path)?;
         let sql_metadata: HashMap<String, String> =
             SqlMetadata::from_sql_reader(&tdf_sql_reader)?;
-        let compression_type =
-            parse_value(&sql_metadata, "TimsCompressionType")?;
-        let max_peaks_per_scan =
-            parse_value(&sql_metadata, "MaxNumPeaksPerScan")?;
+        let (compression_type, max_peaks_per_scan) =
+            compression_settings(&sql_metadata)?;
         let frame_reader = TdfFrameReader::without_metadata(
             path.as_ref(),
             compression_type,
@@ -140,6 +138,15 @@ impl Metadata {
     pub fn path(&self) -> &str {
         &self.path
     }
+}
+
+pub(crate) fn compression_settings(
+    metadata: &HashMap<String, String>,
+) -> Result<(u8, usize), MetadataReaderError> {
+    Ok((
+        parse_value(metadata, "TimsCompressionType")?,
+        parse_value(metadata, "MaxNumPeaksPerScan")?,
+    ))
 }
 
 fn get_mz_bounds(

@@ -1,13 +1,11 @@
-use std::{borrow::Cow, io::Cursor};
+use std::borrow::Cow;
 use timsrust_core::FrameIons;
-use timsrust_core::io::formats::binary::{BinaryError, BinaryReader};
+use timsrust_core::io::formats::binary::BinaryError;
 use timsrust_core::utils::reader::Reader;
 use zstd::decode_all;
 
-use crate::{TDFPath, TDFPathError, TDFPathLike};
+use super::binary::{HEADER_BYTES, TdfBinFileReader};
 
-const U32_SIZE: usize = std::mem::size_of::<u32>();
-const HEADER_SIZE: usize = 2;
 const BLOB_TYPE_SIZE: usize = std::mem::size_of::<u32>();
 
 #[derive(Debug)]
@@ -16,69 +14,22 @@ pub(crate) struct TdfBlobReader {
 }
 
 impl TdfBlobReader {
-    pub(crate) fn new(
-        path: Result<TDFPath, TDFPathError>,
-    ) -> Result<Self, TdfBlobReaderError> {
-        let bin_file_reader = TdfBinFileReader::new(path?)?;
-        let reader = Self { bin_file_reader };
-        Ok(reader)
+    pub(super) fn new(bin_file_reader: TdfBinFileReader) -> Self {
+        Self { bin_file_reader }
     }
 
     fn read_blob_at_offset(
         &self,
         offset: usize,
     ) -> Result<TdfBlob, TdfBlobReaderError> {
-        let offset = self.bin_file_reader.global_file_offset + offset;
-        let byte_count = self
-            .bin_file_reader
-            .get_byte_count(offset)
-            .ok_or(TdfBlobReaderError::InvalidOffset(offset))?;
-        let data = self
-            .bin_file_reader
-            .get_data(offset, byte_count)
-            .ok_or(TdfBlobReaderError::CorruptData)?;
+        let frame = self.bin_file_reader.frame(offset)?;
+        let data = &frame[HEADER_BYTES..];
         if data.is_empty() {
             return Err(TdfBlobReaderError::EmptyData);
         }
-        let bytes = decode_all(Cursor::new(data))
-            .map_err(|_| TdfBlobReaderError::Decompression)?;
-        let blob = TdfBlob::new(Cow::Owned(bytes))?;
-        Ok(blob)
-    }
-}
-
-#[derive(Debug)]
-struct TdfBinFileReader {
-    binary_file: BinaryReader,
-    global_file_offset: usize,
-}
-
-impl TdfBinFileReader {
-    // TODO parse compression1
-    fn new(path: impl TDFPathLike) -> Result<Self, TdfBlobReaderError> {
-        let path = path.to_timstof_path()?;
-        let bin_path = path.tdf_bin();
-        let binary_file = BinaryReader::from(bin_path.as_ref())?;
-        let reader = Self {
-            binary_file,
-            global_file_offset: 0,
-        };
-        Ok(reader)
-    }
-
-    fn get_byte_count(&self, offset: usize) -> Option<usize> {
-        let start = offset;
-        let end = start + U32_SIZE;
-        let raw_byte_count = self.binary_file.read_range(start..end).ok()?;
-        let byte_count =
-            u32::from_le_bytes(raw_byte_count.try_into().ok()?) as usize;
-        Some(byte_count)
-    }
-
-    fn get_data(&self, offset: usize, byte_count: usize) -> Option<Vec<u8>> {
-        let start = offset + HEADER_SIZE * U32_SIZE;
-        let end = offset + byte_count;
-        self.binary_file.read_range(start..end).ok()
+        let bytes =
+            decode_all(data).map_err(|_| TdfBlobReaderError::Decompression)?;
+        Ok(TdfBlob::new(Cow::Owned(bytes))?)
     }
 }
 
@@ -89,14 +40,8 @@ pub(crate) enum TdfBlobReaderError {
     TdfBlob(#[from] TdfBlobError),
     #[error("No binary data")]
     EmptyData,
-    #[error("Data is corrupt")]
-    CorruptData,
     #[error("Decompression fails")]
     Decompression,
-    #[error("Invalid offset {0}")]
-    InvalidOffset(usize),
-    #[error("{0}")]
-    TDFPathError(#[from] TDFPathError),
     #[error("{0}")]
     FileError(#[from] BinaryError),
     #[error("Corrupt frame data")]
@@ -152,18 +97,12 @@ impl Reader<FrameIons> for TdfBlobReader {
     type Error = TdfBlobReaderError;
 
     fn get(&self, index: usize) -> Result<FrameIons, Self::Error> {
-        // let blob = match self.read_blob_at_offset(index) {
-        //     Ok(blob) => blob,
-        //     Err(e) => match e {
-        //         TdfBlobReaderError::EmptyData => {
-        //             return Ok(FrameIons::default());
-        //         },
-        //         _ => return Err(e),
-        //     },
-        // };
         let blob = self.read_blob_at_offset(index)?;
-        let scan_count: usize =
-            blob.get(0).expect("Blob cannot be empty") as usize;
+        let scan_count =
+            blob.get(0).ok_or(TdfBlobReaderError::CorruptFrame)? as usize;
+        if scan_count == 0 || scan_count > blob.len() {
+            return Err(TdfBlobReaderError::CorruptFrame);
+        }
         let peak_count: usize = (blob.len() - scan_count) / 2;
         let scan_offsets = read_scan_offsets(scan_count, peak_count, &blob)?;
         let intensities = read_intensities(scan_count, peak_count, &blob)?;
