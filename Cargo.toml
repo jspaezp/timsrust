@@ -42,7 +42,7 @@ timsrust-cli-core = { path = "clis/timsrust-cli-core", version = "0.6.6", defaul
 # external
 arrow = { version = "57", default-features = false }
 bytemuck = { version = "1", default-features = false }
-object_store = { version = "0.11", default-features = false }
+object_store = { version = "0.13", default-features = false }
 url = { version = "2", default-features = false }
 bytes = { version = "1", default-features = false }
 clap = { version = "4" } # WARNING

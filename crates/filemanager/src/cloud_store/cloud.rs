@@ -2,6 +2,7 @@ mod authenticate;
 
 use crate::{CloudError, cloud_store::CloudProvider, runtime::block_on};
 
+use object_store::ObjectStoreExt;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
@@ -28,9 +29,10 @@ impl CloudObject {
 
     #[allow(clippy::len_without_is_empty)]
     pub(crate) fn len(&self) -> Result<usize, CloudError> {
-        Ok(block_on(self.store.head(&self.path))
-            .map_err(|e| CloudError::ThirdParty(Box::new(e)))?
-            .size)
+        let meta = block_on(self.store.head(&self.path))
+            .map_err(|e| CloudError::ThirdParty(Box::new(e)))?;
+        usize::try_from(meta.size)
+            .map_err(|e| CloudError::ThirdParty(Box::new(e)))
     }
 
     pub(crate) fn children(&self) -> Result<Vec<String>, CloudError> {
@@ -40,10 +42,10 @@ impl CloudObject {
             block_on(self.store.list_with_delimiter(prefix.as_ref()))
                 .map_err(|e| CloudError::ThirdParty(Box::new(e)))?;
         for obj in list_result.objects {
-            children.push(format!("{}/{}", &self.base, obj.location));
+            children.push(format!("{}/{}", self.base, obj.location));
         }
         for prefix in list_result.common_prefixes {
-            children.push(format!("{}/{}/", &self.base, prefix));
+            children.push(format!("{}/{}/", self.base, prefix));
         }
         Ok(children)
     }
@@ -53,6 +55,7 @@ impl CloudObject {
         range: impl std::ops::RangeBounds<usize>,
     ) -> Result<Vec<u8>, CloudError> {
         let range = crate::range(range, self.len()?);
+        let range = range.start as u64..range.end as u64;
         let data = block_on(self.store.get_range(&self.path, range))
             .map_err(|e| CloudError::ThirdParty(Box::new(e)))?;
         Ok(data.to_vec())
@@ -82,7 +85,7 @@ impl CloudObject {
                 let end = (offset + DOWNLOAD_CHUNK_SIZE).min(expected_size);
                 let bytes = self
                     .store
-                    .get_range(&self.path, offset..end)
+                    .get_range(&self.path, offset as u64..end as u64)
                     .await
                     .map_err(|e| CloudError::ThirdParty(Box::new(e)))?;
                 if bytes.len() != end - offset {
@@ -169,5 +172,32 @@ impl CloudObject {
 
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_store_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+        let object = CloudObject {
+            store: Arc::new(object_store::memory::InMemory::new()),
+            path: "run.d/analysis.tdf_bin".into(),
+            base: String::new(),
+        };
+        object.upload_bytes(b"0123456789".to_vec())?;
+        assert_eq!(object.len()?, 10);
+        assert_eq!(object.range(2..6)?, b"2345");
+        assert_eq!(object.range(8..)?, b"89");
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("copy.bin");
+        object.download_to(&path)?;
+        assert_eq!(std::fs::read(&path)?, b"0123456789");
+        std::fs::write(&path, b"new")?;
+        object.upload_from(&path)?;
+        assert_eq!(object.range(..)?, b"new");
+        Ok(())
     }
 }
